@@ -1702,6 +1702,20 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         imageFeatures = embedVision(imageFeatures)
         imageFeatures = imageFeatures.asType(inputsEmbeds.dtype)
 
+        // The vision tower returns one [imageSeqLength, hidden] block per image, so for
+        // N images `imageFeatures` is shaped [N, imageSeqLength, hidden]. The prompt
+        // contains N * imageSeqLength image placeholder tokens (one expansion per image),
+        // so flatten the per-image batch into a single [1, N * imageSeqLength, hidden]
+        // sequence before the count check. The original guard compared the prompt's
+        // N * imageSeqLength placeholders against `imageFeatures.dim(1)` (a single image's
+        // imageSeqLength), which only matched when N == 1 and threw imageTokenCountMismatch
+        // for every multi-image request. The masked scatter below already flattens the
+        // source in image-major order, which matches the prompt's image-major placeholder
+        // order, so no further change is needed.
+        if imageFeatures.ndim == 3 {
+            imageFeatures = imageFeatures.reshaped([1, -1, imageFeatures.dim(2)])
+        }
+
         let imageMask = inputIds .== config.imageTokenId
         let expectedImageTokens = imageMask.asType(.int32).sum().item(Int.self)
 
