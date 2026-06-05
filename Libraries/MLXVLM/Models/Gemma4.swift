@@ -6,7 +6,7 @@ import MLXNN
 
 // Based on https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/models/gemma4
 
-private enum Gemma4Error: LocalizedError {
+enum Gemma4Error: LocalizedError {
     case imageTokenCountMismatch(expectedVisionTokens: Int, actualPromptTokens: Int)
 
     var errorDescription: String? {
@@ -18,7 +18,7 @@ private enum Gemma4Error: LocalizedError {
     }
 }
 
-private func gemma4BuildLayerTypes(hiddenLayers: Int, slidingWindowPattern: Int) -> [String] {
+func gemma4BuildLayerTypes(hiddenLayers: Int, slidingWindowPattern: Int) -> [String] {
     let pattern =
         Array(repeating: "sliding_attention", count: max(slidingWindowPattern - 1, 0))
         + ["full_attention"]
@@ -31,7 +31,7 @@ private func gemma4BuildLayerTypes(hiddenLayers: Int, slidingWindowPattern: Int)
     return Array(result.prefix(hiddenLayers))
 }
 
-private func gemma4DefaultTextRopeParameters() -> [String: [String: StringOrNumber]] {
+func gemma4DefaultTextRopeParameters() -> [String: [String: StringOrNumber]] {
     [
         "full_attention": [
             "partial_rotary_factor": .float(1.0),
@@ -53,7 +53,7 @@ private func gemma4DefaultVisionRopeParameters() -> [String: StringOrNumber] {
     ]
 }
 
-private func gemma4MaskedScatter(
+func gemma4MaskedScatter(
     inputTensor: MLXArray, mask: MLXArray, source: MLXArray
 ) -> MLXArray {
     let flattenedInput = inputTensor.flattened()
@@ -167,7 +167,7 @@ private func gemma4EnsureFusedSDPA(
     )[.ellipsis, ..<d]
 }
 
-private enum Gemma4SharedKVState {
+enum Gemma4SharedKVState {
     case regular(keys: MLXArray, values: MLXArray)
     case quantized(
         keys: (MLXArray, MLXArray, MLXArray?),
@@ -187,7 +187,7 @@ private enum Gemma4SharedKVState {
     }
 }
 
-private func gemma4AdjustAttentionMask(
+func gemma4AdjustAttentionMask(
     _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
     keyLength: Int
 ) -> MLXFast.ScaledDotProductAttentionMaskMode {
@@ -447,7 +447,7 @@ public struct Gemma4Configuration: Codable, Sendable {
 
 // MARK: - Text
 
-private final class Gemma4RMSNormNoScale: Module, UnaryLayer {
+final class Gemma4RMSNormNoScale: Module, UnaryLayer {
     let eps: Float
 
     init(eps: Float = 1e-6) {
@@ -460,7 +460,7 @@ private final class Gemma4RMSNormNoScale: Module, UnaryLayer {
     }
 }
 
-private final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
+final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
     let eps: Float
     @ModuleInfo var weight: MLXArray
 
@@ -475,7 +475,7 @@ private final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
     }
 }
 
-private final class Gemma4TextMLP: Module, UnaryLayer {
+final class Gemma4TextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -497,7 +497,7 @@ private final class Gemma4TextMLP: Module, UnaryLayer {
     }
 }
 
-private final class Gemma4TextRouter: Module {
+final class Gemma4TextRouter: Module {
     let topKExperts: Int
     private let rootSize: Float
 
@@ -539,7 +539,7 @@ private final class Gemma4TextRouter: Module {
     }
 }
 
-private final class Gemma4TextExperts: Module {
+final class Gemma4TextExperts: Module {
     @ModuleInfo(key: "switch_glu") var switchGLU: SwitchGLU
 
     init(config: Gemma4TextConfiguration) {
@@ -576,7 +576,7 @@ private final class Gemma4TextExperts: Module {
     }
 }
 
-private final class Gemma4ScaledLinear: Module, UnaryLayer {
+final class Gemma4ScaledLinear: Module, UnaryLayer {
     @ModuleInfo(key: "weight") var weight: MLXArray
     let scalar: Float
 
@@ -591,7 +591,7 @@ private final class Gemma4ScaledLinear: Module, UnaryLayer {
     }
 }
 
-private final class Gemma4TextAttention: Module {
+final class Gemma4TextAttention: Module {
     let config: Gemma4TextConfiguration
     let layerIdx: Int
     let layerType: String
@@ -742,7 +742,7 @@ private final class Gemma4TextAttention: Module {
     }
 }
 
-private final class Gemma4TextDecoderLayer: Module {
+final class Gemma4TextDecoderLayer: Module {
     let layerType: String
     let enableMoE: Bool
 
@@ -859,7 +859,7 @@ private final class Gemma4TextDecoderLayer: Module {
     }
 }
 
-private final class Gemma4TextBackbone: Module {
+final class Gemma4TextBackbone: Module {
     let config: Gemma4TextConfiguration
     let firstKVSharedLayerIdx: Int
     let layerIdxToCacheIdx: [Int]
@@ -968,7 +968,11 @@ private final class Gemma4TextBackbone: Module {
         inputsEmbeds: MLXArray? = nil,
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
         cache: [KVCache?]? = nil,
-        perLayerInputs: MLXArray? = nil
+        perLayerInputs: MLXArray? = nil,
+        maskOverrides: (
+            full: MLXFast.ScaledDotProductAttentionMaskMode?,
+            sliding: MLXFast.ScaledDotProductAttentionMaskMode?
+        )? = nil
     ) -> MLXArray {
         let h0: MLXArray
         if let inputsEmbeds {
@@ -999,7 +1003,21 @@ private final class Gemma4TextBackbone: Module {
             cache ?? Array(repeating: nil as KVCache?, count: max(firstKVSharedLayerIdx, 1))
         let fullMask: MLXFast.ScaledDotProductAttentionMaskMode
         let slidingMask: MLXFast.ScaledDotProductAttentionMaskMode
-        if let mask {
+        if let overrides = maskOverrides {
+            // Per-layer-type mask overrides supplied by caller (e.g. Gemma4Unified).
+            // Fall back to the auto-computed mask for whichever type has no override.
+            let autoFull = createAttentionMask(
+                h: h0,
+                cache: firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil)
+            let autoSliding = createAttentionMask(
+                h: h0,
+                cache: firstSlidingCacheIdx < localCache.count
+                    ? localCache[firstSlidingCacheIdx] : nil,
+                windowSize: config.slidingWindow
+            )
+            fullMask = overrides.full ?? autoFull
+            slidingMask = overrides.sliding ?? autoSliding
+        } else if let mask {
             fullMask = mask
             slidingMask = mask
         } else {
@@ -1054,7 +1072,7 @@ private final class Gemma4TextBackbone: Module {
     }
 }
 
-private final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
+final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
     let config: Gemma4TextConfiguration
     let finalLogitSoftcapping: Float?
 
@@ -1100,11 +1118,15 @@ private final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
         cache: [KVCache]? = nil,
         inputsEmbeds: MLXArray? = nil,
         perLayerInputs: MLXArray? = nil,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+        mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+        maskOverrides: (
+            full: MLXFast.ScaledDotProductAttentionMaskMode?,
+            sliding: MLXFast.ScaledDotProductAttentionMaskMode?
+        )? = nil
     ) -> LMOutput {
         let output = model(
             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
-            perLayerInputs: perLayerInputs
+            perLayerInputs: perLayerInputs, maskOverrides: maskOverrides
         )
         let logits: MLXArray
         if let lmHead {
@@ -1625,7 +1647,7 @@ private final class Gemma4VisionModel: Module {
     }
 }
 
-private final class Gemma4MultimodalEmbedder: Module, UnaryLayer {
+final class Gemma4MultimodalEmbedder: Module, UnaryLayer {
     @ModuleInfo(key: "embedding_projection") var embeddingProjection: Linear
     @ModuleInfo(key: "embedding_pre_projection_norm") var embeddingPreProjectionNorm:
         Gemma4RMSNormNoScale
