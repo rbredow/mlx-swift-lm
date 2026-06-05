@@ -370,6 +370,118 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
         return MLXArray(allIds, [frames.count, padTo, 2])
     }
 
+    // MARK: - Bidirectional vision mask (Chunk D)
+    //
+    // Matches Python gemma4_language.py lines 455-550 (_block_sequence_ids_for_mask,
+    // _apply_blockwise_bidirectional_overlay, _make_masks).
+    //
+    // Active only during prefill (seq_len > 1) when the text config has
+    // use_bidirectional_attention == "vision" and the prompt contains image tokens.
+    //
+    // Block derivation: image-token positions form contiguous runs (blocks 0, 1, 2 …);
+    // non-image positions receive block-id -1.  We derive this purely from
+    // input_ids == imageTokenId (boi/eoi tokens break the runs naturally for image inputs,
+    // which is equivalent to Python's mm_token_type_ids == 1 test).
+    //
+    // Overlay: same_block[q,k] = (block_q != -1) & (block_q == block_k).
+    // Final mask = causal_base | same_block  (punches bidirectional holes for vision).
+    //
+    // Output shape: [L, L] bool (broadcast over [B, H, L, L] inside SDPA).
+
+    /// Derive contiguous-run block IDs from a flat 1-D token array.
+    ///
+    /// - Parameter tokens: `[L]` Int32 array of token ids.
+    /// - Returns: `[L]` Int32 where vision-token runs are numbered 0, 1, 2 … and
+    ///   non-vision positions are -1.
+    ///
+    /// - Note: `internal` (not `private`) to allow `@testable import MLXVLM` access in tests.
+    internal static func blockSequenceIds(tokens: MLXArray, imageTokenId: Int) -> MLXArray {
+        // is_vision: [L] bool
+        let isVision = (tokens .== MLXArray(Int32(imageTokenId)))
+
+        // Detect run starts: is_vision[i] & !is_vision[i-1].
+        // Prepend a false so prev[0] = false.
+        let L = tokens.dim(0)
+        let falsePad = (MLXArray([Int32(0)]) .!= MLXArray([Int32(0)]))  // 1-element false bool
+        let prev = concatenated([falsePad, isVision[..<(L - 1)]], axis: 0)
+        let starts = logicalAnd(isVision, logicalNot(prev))
+
+        // cumsum of starts (as int32) gives 1-based block ids; subtract 1 for 0-based.
+        let groupIds = cumsum(starts.asType(DType.int32), axis: 0) - 1
+
+        // Non-vision positions get -1.
+        return MLX.where(isVision, groupIds, MLXArray(Int32(-1)))
+    }
+
+    /// Build [L, L] boolean bidirectional overlay: True where (q,k) are in the same
+    /// vision block.
+    private static func buildBiDirOverlay(
+        blockIds: MLXArray  // [L] Int32
+    ) -> MLXArray {
+        // q_blocks: [L, 1]   k_blocks: [1, L]
+        let qBlocks = expandedDimensions(blockIds, axis: 1)  // [L, 1]
+        let kBlocks = expandedDimensions(blockIds, axis: 0)  // [1, L]
+        // same_block[q,k] = (block_q != -1) && (block_q == block_k)
+        let notPad = qBlocks .!= MLXArray(Int32(-1))
+        let sameBlock = logicalAnd(notPad, qBlocks .== kBlocks)
+        return sameBlock  // [L, L] bool
+    }
+
+    /// Build per-layer-type maskOverrides for the bidirectional vision attention overlay.
+    ///
+    /// Returns `nil` when the overlay conditions are not met (text-only, seq_len == 1,
+    /// or `use_bidirectional_attention != "vision"`).
+    ///
+    /// - Parameters:
+    ///   - tokens:        `[1, L]` input token ids.
+    ///   - slidingWindow: The sliding-window size (from `config.textConfiguration.slidingWindow`).
+    /// - Returns: `(full: .array(boolMask[L,L]), sliding: .array(boolMask[L,L]))` or `nil`.
+    private func buildBidirectionalMasks(
+        tokens: MLXArray,
+        slidingWindow: Int
+    ) -> (full: MLXFast.ScaledDotProductAttentionMaskMode,
+          sliding: MLXFast.ScaledDotProductAttentionMaskMode)?
+    {
+        // Conditions mirror Python _make_masks lines 499-505:
+        //   use_bidirectional_attention == "vision"  AND  has_visual_tokens  AND
+        //   NOT has_audio_tokens  AND  seq_len > 1  (prefill only).
+        guard config.textConfiguration.useBidirectionalAttention == "vision" else { return nil }
+
+        // tokens shape is [1, L]; get the 1-D sequence.
+        let L = tokens.dim(1)
+        guard L > 1 else { return nil }
+
+        let flatTokens = tokens.flattened()  // [L]
+
+        // Check for image tokens (vision) and audio tokens.
+        let hasVision = MLX.any(flatTokens .== MLXArray(Int32(config.imageTokenId))).item(Bool.self)
+        guard hasVision else { return nil }
+
+        if let audioTokenId = config.audioTokenId {
+            let hasAudio = MLX.any(flatTokens .== MLXArray(Int32(audioTokenId))).item(Bool.self)
+            if hasAudio { return nil }
+        }
+
+        // Derive block IDs and overlay.
+        let blockIds = Self.blockSequenceIds(tokens: flatTokens, imageTokenId: config.imageTokenId)
+        let overlay = Self.buildBiDirOverlay(blockIds: blockIds)  // [L, L] bool
+
+        // Build causal base masks at offset=0 (prefill with empty caches).
+        // Full-attention: plain causal [L, L].
+        let fullBase = createCausalMask(n: L, offset: 0, windowSize: nil)  // [L, L] bool
+        // Sliding-attention: causal with sliding window [L, L].
+        let slidingBase = createCausalMask(n: L, offset: 0, windowSize: slidingWindow)  // [L, L]
+
+        // Apply overlay: final = base | same_block.
+        let fullFinal = logicalOr(fullBase, overlay)
+        let slidingFinal = logicalOr(slidingBase, overlay)
+
+        return (
+            full: .array(fullFinal),
+            sliding: .array(slidingFinal)
+        )
+    }
+
     // MARK: - prepare (main multimodal forward pass)
     //
     // mlx-swift-lm prefill chunking notes:
@@ -401,19 +513,22 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
                 imagePositionIds: imagePositionIds
             )
 
-            // TODO(gemma4-unified chunk D): bidirectional vision mask overlay.
-            // When chunk D is implemented, pass a maskOverrides tuple here so the
-            // backbone applies full (non-causal) attention over vision-token positions.
-            // Structure: compute the vision token positions from input_ids == imageTokenId,
-            // build a bidirectional mask for those positions, and pass:
-            //   maskOverrides: (full: visionBiMask, sliding: nil)
-            // For now we pass nil, using standard causal attention everywhere.
+            // Chunk D: bidirectional vision mask overlay.
+            // Build [L, L] boolean masks for full- and sliding-attention layers so that
+            // all positions within the same vision-token run can attend to each other
+            // (non-causal within-block), while text positions stay purely causal.
+            // The overlay is OR-ed onto the causal base, matching Python lines 529-548.
+            let maskOverrides = buildBidirectionalMasks(
+                tokens: input.text.tokens,
+                slidingWindow: config.textConfiguration.slidingWindow
+            )
+
             let result = languageModel(
                 nil,
                 cache: cache,
                 inputsEmbeds: inputsEmbeds,
                 perLayerInputs: perLayerInputs,
-                maskOverrides: nil
+                maskOverrides: maskOverrides
             )
             return .logits(result)
         } else {
