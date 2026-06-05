@@ -234,6 +234,9 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
     public let layerTypes: [String]
     public let ropeParameters: [String: [String: StringOrNumber]]
     public let tieWordEmbeddings: Bool
+    /// Present in gemma4_unified_text configs. The string value "vision" means the model applies
+    /// bidirectional (non-causal) attention over vision tokens during prefill.
+    public let useBidirectionalAttention: String?
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -264,6 +267,7 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
         case layerTypes = "layer_types"
         case ropeParameters = "rope_parameters"
         case tieWordEmbeddings = "tie_word_embeddings"
+        case useBidirectionalAttention = "use_bidirectional_attention"
     }
 
     public init(from decoder: any Swift.Decoder) throws {
@@ -317,6 +321,8 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
                 hiddenLayers: hiddenLayers, slidingWindowPattern: slidingWindowPattern)
         tieWordEmbeddings =
             try c.decodeIfPresent(Bool.self, forKey: CodingKeys.tieWordEmbeddings) ?? true
+        useBidirectionalAttention = try c.decodeIfPresent(
+            String.self, forKey: CodingKeys.useBidirectionalAttention)
     }
 }
 
