@@ -333,49 +333,41 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
     // MARK: - Derive position IDs from LMInput frames
 
     /// Generate image_position_ids from the per-image frame dimensions stored in
-    /// `LMInput.ProcessedImage.frames`. Each frame is [1, pH, pW] where pH and pW
-    /// are the number of patches (not pixels). We build [N, max_patches, 2] with -1 padding.
+    /// `LMInput.ProcessedImage.frames`. Each frame is THW(1, pH, pW) where pH and pW
+    /// are the 48px patch-grid dimensions emitted by Gemma4UnifiedProcessor.
+    /// We build [N, padTo, 2] with (col, row) ids in row-major patch order — identical
+    /// to the Python processor's `np.meshgrid(..., indexing="xy")` — padded with -1 rows.
     ///
-    /// For the Gemma4Unified processor the pixel values are pre-patchified, so
-    /// each "pixel" in the pixel_values tensor is already a patch vector of length patch_dim.
-    /// Thus pH = T (time=1), pW = H (actual patch count per row already encoded).
-    ///
-    /// NOTE: If the concurrent Gemma4UnifiedProcessor (Chunk A) stores pre-computed
-    /// position IDs (e.g. as an extra field), this function is bypassed.
-    private func derivePositionIds(from frames: [THW], patchesPerSide: [Int]?) -> MLXArray? {
-        // frames: [THW] where T=1, H=pH, W=pW for each image.
-        guard !frames.isEmpty else { return nil }
-
-        // Maximum patch count across images.
-        let patchCounts = frames.map { $0.h * $0.w }
-        let maxPatches = patchCounts.max() ?? 0
-        guard maxPatches > 0 else { return nil }
+    /// `padTo` must equal the pixel tensor's patch-row count (pixels.dim(1), normally
+    /// max_soft_tokens = 280) so positional adds broadcast against the embedded patches.
+    private func derivePositionIds(from frames: [THW], padTo: Int) -> MLXArray? {
+        guard !frames.isEmpty, padTo > 0 else { return nil }
 
         var allIds = [Int32]()
-        allIds.reserveCapacity(frames.count * maxPatches * 2)
+        allIds.reserveCapacity(frames.count * padTo * 2)
 
-        for (frameIdx, frame) in frames.enumerated() {
+        for frame in frames {
             let pH = frame.h
             let pW = frame.w
-            let realCount = pH * pW
+            let realCount = min(pH * pW, padTo)
 
-            // Fill real patches with (x=col, y=row) ids.
-            for row in 0 ..< pH {
+            // Fill real patches with (x=col, y=row) ids, row-major.
+            outer: for row in 0 ..< pH {
                 for col in 0 ..< pW {
+                    if row * pW + col >= realCount { break outer }
                     allIds.append(Int32(col))
                     allIds.append(Int32(row))
                 }
             }
-            // Pad remaining with -1.
-            let padding = maxPatches - realCount
-            for _ in 0 ..< padding {
+            // Pad remaining rows with -1 (masked out by the vision embedder and
+            // dropped during compaction).
+            for _ in 0 ..< (padTo - realCount) {
                 allIds.append(-1)
                 allIds.append(-1)
             }
-            _ = frameIdx  // suppress unused warning
         }
 
-        return MLXArray(allIds, [frames.count, maxPatches, 2])
+        return MLXArray(allIds, [frames.count, padTo, 2])
     }
 
     // MARK: - prepare (main multimodal forward pass)
@@ -393,10 +385,12 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
         -> PrepareResult
     {
         if let imageData = input.image {
-            // Derive position IDs from frame dimensions if available.
+            // Derive position IDs from the patch-grid frames, padded to the pixel
+            // tensor's row count so shapes align in the vision embedder.
             let imagePositionIds: MLXArray?
             if let frames = imageData.frames, !frames.isEmpty {
-                imagePositionIds = derivePositionIds(from: frames, patchesPerSide: nil)
+                imagePositionIds = derivePositionIds(
+                    from: frames, padTo: imageData.pixels.dim(1))
             } else {
                 imagePositionIds = nil
             }

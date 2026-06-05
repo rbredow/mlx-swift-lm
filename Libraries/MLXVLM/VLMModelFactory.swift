@@ -90,6 +90,7 @@ public enum VLMTypeRegistry {
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
         "gemma4": create(Gemma4Configuration.self, Gemma4.init),
+        "gemma4_unified": create(Gemma4UnifiedConfiguration.self, Gemma4Unified.init),
         "smolvlm": create(SmolVLM2Configuration.self, SmolVLM2.init),
         "fastvlm": create(FastVLMConfiguration.self, FastVLM.init),
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
@@ -119,6 +120,8 @@ public enum VLMProcessorTypeRegistry {
             Gemma3ProcessorConfiguration.self, Gemma3Processor.init),
         "Gemma4Processor": create(
             Gemma4ProcessorConfiguration.self, Gemma4Processor.init),
+        "Gemma4UnifiedProcessor": create(
+            Gemma4UnifiedProcessorConfiguration.self, Gemma4UnifiedProcessor.init),
         "SmolVLMProcessor": create(
             SmolVLMProcessorConfiguration.self, SmolVLMProcessor.init),
         "FastVLMProcessor": create(
@@ -232,6 +235,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         extraEOSTokens: ["<end_of_turn>"]
     )
 
+    static public let gemma4_12B_it_4bit = ModelConfiguration(
+        id: "mlx-community/gemma-4-12B-it-4bit",
+        defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<end_of_turn>"]
+    )
+
     static public let smolvlm = ModelConfiguration(
         id: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx",
         defaultPrompt:
@@ -266,6 +275,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             gemma3_27B_qat_4bit,
             gemma4_E2B_it_4bit,
             gemma4_E4B_it_4bit,
+            gemma4_12B_it_4bit,
             gemma4_26BA4B_it_4bit,
             gemma4_31B_it_4bit,
             smolvlm,

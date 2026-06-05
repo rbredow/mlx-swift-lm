@@ -1,6 +1,7 @@
 // Copyright © 2025 Apple Inc.
 
 import CoreImage
+import CoreImage.CIFilterBuiltins
 import Foundation
 import MLX
 import MLXLMCommon
@@ -175,49 +176,44 @@ public struct Gemma4UnifiedProcessorConfiguration: Codable, Sendable {
 ///
 /// Reference: `get_aspect_ratio_preserving_size` in
 ///   transformers/models/gemma4/image_processing_pil_gemma4.py
+/// Faithful port of transformers' `get_aspect_ratio_preserving_size`
+/// (video_processing_gemma4.py): scale (up OR down) toward a total-pixel budget
+/// of `maxPatches × patchSize²` (with the default 2520 × 16² = 645,120 px),
+/// flooring both dims to multiples of `poolingKernelSize × patchSize` (48).
+/// The resulting 48px model-patch count is therefore ≤ maxPatches / k² = 280.
 public func gemma4UnifiedAspectRatioResize(
     height: Int,
     width: Int,
-    modelPatchSize: Int,
-    maxPatches: Int
+    patchSize: Int,
+    maxPatches: Int,
+    poolingKernelSize: Int
 ) -> (height: Int, width: Int) {
     let totalPx = Double(height * width)
-    let targetPx = Double(maxPatches) * Double(modelPatchSize * modelPatchSize)
-    let factor = sqrt(targetPx / totalPx)
+    let targetPx = Double(maxPatches) * Double(patchSize * patchSize)
+    let factor = (targetPx / totalPx).squareRoot()
     let idealH = factor * Double(height)
     let idealW = factor * Double(width)
+    let sideMult = poolingKernelSize * patchSize  // = model_patch_size = 48
 
-    var targetH = Int(floor(idealH / Double(modelPatchSize))) * modelPatchSize
-    var targetW = Int(floor(idealW / Double(modelPatchSize))) * modelPatchSize
+    var targetH = Int(floor(idealH / Double(sideMult))) * sideMult
+    var targetW = Int(floor(idealW / Double(sideMult))) * sideMult
 
-    // Edge-case: one or both dimensions rounded to 0
-    let maxSide =
-        (maxPatches / (modelPatchSize * modelPatchSize)) * modelPatchSize
-    // Note: maxPatches is already modelPatchSize-aware here; we want the largest single-side
-    // dim that keeps the patch count in budget.  For a 1×N strip, that is
-    // (maxPatches * modelPatchSize²) / modelPatchSize = maxPatches * modelPatchSize.
-    // But the Python caps at `(max_patches // pooling_kernel_size**2) * side_mult` where
-    // side_mult = pooling_kernel_size * patch_size = model_patch_size. So the cap is just
-    // `max_patches * model_patch_size / pooling_kernel_size^2 * model_patch_size`...
-    // Simpler: the Python expression collapses to maxSoftTokens * modelPatchSize.
-    // We received maxPatches = maxSoftTokens * k^2, so maxSoftTokens = maxPatches / k^2.
-    // For the default (280, k=3, mps=48): maxSoftTokens=280, maxSide=280*48=13440.
-    // We implement it directly:
-    let maxSideLength = Int(sqrt(Double(maxPatches))) * modelPatchSize
+    precondition(
+        targetH != 0 || targetW != 0,
+        "Attempting to resize \(height)x\(width) to a 0x0 image")
 
-    if targetH == 0 && targetW == 0 {
-        targetH = modelPatchSize
-        targetW = modelPatchSize
-    } else if targetH == 0 {
-        targetH = modelPatchSize
-        targetW = min(Int(floor(Double(width) / Double(height))) * modelPatchSize, maxSideLength)
+    // Extreme aspect ratios: one dimension floored to 0 — pin it to one
+    // patch row/col and cap the other (matches the Python edge-case handling).
+    let maxSideLength = (maxPatches / (poolingKernelSize * poolingKernelSize)) * sideMult
+    if targetH == 0 {
+        targetH = sideMult
+        targetW = min(Int(floor(Double(width) / Double(height))) * sideMult, maxSideLength)
     } else if targetW == 0 {
-        targetW = modelPatchSize
-        targetH = min(Int(floor(Double(height) / Double(width))) * modelPatchSize, maxSideLength)
+        targetW = sideMult
+        targetH = min(Int(floor(Double(height) / Double(width))) * sideMult, maxSideLength)
     }
 
-    _ = maxSide  // suppress unused-variable warning
-    return (max(targetH, modelPatchSize), max(targetW, modelPatchSize))
+    return (targetH, targetW)
 }
 
 /// Patchify a (C, H, W) float32 MLXArray into [num_patches, C*pS*pS] and compute
@@ -328,25 +324,14 @@ public struct Gemma4UnifiedMessageGenerator: MessageGenerator {
 ///   6. Token expansion in the prompt: each <image> placeholder → boi + N×imageToken + eoi
 ///      where N is the **real** patch count for that specific image (not a fixed imageSeqLength)
 ///
-/// LMInput layout used:
+/// LMInput layout used (consumed by Gemma4Unified.prepare):
 ///   - `input.text.tokens`: int32 [1, seq_len] — fully expanded token sequence
 ///   - `input.image?.pixels`: float32 [N_images, 280, 6912] — stacked padded patches
-///   - `input.image?.frames`: [THW(1, 280, 1)] × N_images — carries real patch count in T
-///
-/// The model (Gemma4Unified.swift, Chunk B) must read:
-///   - `input.image!.pixels` → shape [N, 280, 6912]
-///   - `input.image!.frames[i].T` → real patch count (num_soft_tokens) for image i
-///   - `input.image!.frames` is also used to extract position_ids; these are embedded in
-///     `input.image!.pixels`'s last dimension not separately — see note below.
-///
-/// NOTE on position_ids: the position ids [N, 280, 2] cannot be stored in LMInput's current
-/// ProcessedImage struct without adding a new field.  Instead, the model chunk must re-derive
-/// them from the flattened patch grid (it knows H×W from the real patch count and the patch
-/// size).  Alternatively, the registration chunk can extend ProcessedImage.  We store the
-/// position_ids as part of the pixels tensor by concatenating them: the actual pixel payload
-/// is [N, 280, 6912] and positions are [N, 280, 2], so the combined tensor is
-/// [N, 280, 6914].  The model reads pixels[..., :6912] and position_ids[..., 6912:].
-/// This is a deliberate encoding contract: the model chunk MUST split on dim=-1 at index 6912.
+///   - `input.image?.frames`: [THW(1, pH_i, pW_i)] × N_images — the 48px patch grid of
+///     image i (so realPatchCount_i = pH_i × pW_i). The model re-derives position ids
+///     (col, row) row-major from the grid — identical to the meshgrid this processor
+///     computes — padded with -1 rows to pixels.dim(1). ProcessedImage has no slot for
+///     a separate position-id tensor, and the grid fully determines it.
 public struct Gemma4UnifiedProcessor: UserInputProcessor {
     public let config: Gemma4UnifiedProcessorConfiguration
     public let tokenizer: any Tokenizer
@@ -363,9 +348,11 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
     /// Returns:
     ///   - paddedPatches: float32 [maxSoftTokens, pS*pS*C]
     ///   - paddedPositions: int64 [maxSoftTokens, 2]  (padding rows are -1)
-    ///   - realPatchCount: Int  (actual non-padded patches)
+    ///   - realPatchCount: Int  (actual non-padded patches, == gridH × gridW)
+    ///   - gridH/gridW: the 48px patch grid dimensions after resize
     public func preprocessSingleImage(_ ciImage: CIImage) -> (
-        paddedPatches: MLXArray, paddedPositions: MLXArray, realPatchCount: Int
+        paddedPatches: MLXArray, paddedPositions: MLXArray, realPatchCount: Int,
+        gridH: Int, gridW: Int
     ) {
         let modelPatchSize = config.modelPatchSize
         let maxSoftTokens = config.maxSoftTokens
@@ -374,23 +361,31 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         // 1. Convert to sRGB
         let srgbImage = MediaProcessing.inSRGBToneCurveSpace(ciImage)
 
-        // 2. Aspect-ratio-preserving resize
+        // 2. Aspect-ratio-preserving resize (edge-clamped bicubic).
+        //    PIL's resize clamps at image edges; CIBicubicScaleTransform samples
+        //    transparent black beyond the extent, which bleeds darkness into edge
+        //    patches (catastrophically so when upscaling small images). Clamp to
+        //    extent first, scale, then crop to the exact target rect.
         let naturalSize = ciImage.extent.size
         let (targetH, targetW) = gemma4UnifiedAspectRatioResize(
             height: Int(naturalSize.height),
             width: Int(naturalSize.width),
-            modelPatchSize: modelPatchSize,
-            maxPatches: maxPatches
+            patchSize: config.patchSize,
+            maxPatches: maxPatches,
+            poolingKernelSize: config.poolingKernelSize
         )
-        let targetSize = CGSize(width: targetW, height: targetH)
-        let resizedImage = MediaProcessing.resampleBicubic(srgbImage, to: targetSize)
+        let scaleFilter = CIFilter.bicubicScaleTransform()
+        scaleFilter.inputImage = srgbImage.clampedToExtent()
+        scaleFilter.scale = Float(CGFloat(targetH) / srgbImage.extent.height)
+        scaleFilter.aspectRatio = Float(
+            (CGFloat(targetW) / srgbImage.extent.width)
+                / (CGFloat(targetH) / srgbImage.extent.height))
+        let resizedImage = scaleFilter.outputImage!.cropped(
+            to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
 
-        // 3. Convert to MLXArray (shape [H, W, C], float32, values in [0, 1])
-        //    MediaProcessing.asMLXArray returns channel-last [H, W, 3] already in [0,1].
-        //    We need channel-first (C, H, W) for patchification.
-        let hwcArray = MediaProcessing.asMLXArray(resizedImage)  // [H, W, C]
-        // Transpose to (C, H, W)
-        let chwArray = hwcArray.transposed(2, 0, 1)  // [C, H, W]
+        // 3. Convert to MLXArray. MediaProcessing.asMLXArray returns [1, C, H, W]
+        //    float32 in [0, 1]; drop the batch dim for patchification.
+        let chwArray = MediaProcessing.asMLXArray(resizedImage).squeezed(axis: 0)  // [C, H, W]
 
         // 4. Rescale: MediaProcessing.asMLXArray already returns [0, 1], matching 1/255 rescale.
         //    The config's do_normalize is false, so no further normalisation.
@@ -408,7 +403,8 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
             targetLength: maxSoftTokens
         )
 
-        return (paddedPatches, paddedPositions, realPatchCount)
+        return (paddedPatches, paddedPositions, realPatchCount, targetH / modelPatchSize,
+            targetW / modelPatchSize)
     }
 
     // MARK: - Full UserInput → LMInput
@@ -423,26 +419,25 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         var processedImage: LMInput.ProcessedImage?
 
         if !input.images.isEmpty {
-            var allCombinedPatches: [MLXArray] = []
+            var allPatches: [MLXArray] = []
             var realPatchCounts: [Int] = []
             var thwFrames: [THW] = []
 
             for imageInput in input.images {
                 let ciImage = try imageInput.asCIImage()
-                let (paddedPatches, paddedPositions, realCount) = preprocessSingleImage(ciImage)
-                // Combine patches [280, 6912] and positions [280, 2] → [280, 6914]
-                let combined = concatenated([paddedPatches, paddedPositions.asType(.float32)], axis: 1)
-                allCombinedPatches.append(combined)
+                let (paddedPatches, _, realCount, gridH, gridW) = preprocessSingleImage(ciImage)
+                allPatches.append(paddedPatches)
                 realPatchCounts.append(realCount)
-                // Store real patch count in T; H and W are 1 (not used downstream for spatial dims)
-                thwFrames.append(THW(realCount, 1, 1))
+                // THW(1, pH, pW): the 48px patch grid — the model re-derives the
+                // (col, row) position ids from this grid (T is unused/1).
+                thwFrames.append(THW(1, gridH, gridW))
             }
 
-            // Stack → [N_images, 280, 6914]
-            let stackedCombined = stacked(allCombinedPatches, axis: 0)
+            // Stack → [N_images, 280, 6912]
+            let stackedPatches = stacked(allPatches, axis: 0)
 
             processedImage = LMInput.ProcessedImage(
-                pixels: stackedCombined,
+                pixels: stackedPatches,
                 frames: thwFrames
             )
 

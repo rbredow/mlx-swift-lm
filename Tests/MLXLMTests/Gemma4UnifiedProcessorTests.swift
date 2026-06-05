@@ -116,63 +116,70 @@ public class Gemma4UnifiedProcessorTests: XCTestCase {
 
     // MARK: - Aspect-ratio resize (pure math — always runs)
 
+    // Budget: maxPatches × patchSize² = 2520 × 16² = 645,120 px → ≤ 280 model
+    // patches of 48px (2520 / 3² ). Expected values computed from the Python
+    // formula in transformers get_aspect_ratio_preserving_size.
+
     func testResizeLargeImageFitsInBudget() {
-        // 6000×4000 should be shrunk so num_patches ≤ 2520, dims divisible by 48
+        // 6000×4000 (W×H): factor √(645120/24e6)=0.164 → H 624, W 960 → 13×20=260.
         let (h, w) = gemma4UnifiedAspectRatioResize(
-            height: 4000, width: 6000, modelPatchSize: 48, maxPatches: 2520)
-        let numPatches = (h / 48) * (w / 48)
-        XCTAssertLessThanOrEqual(numPatches, 2520)
-        XCTAssertEqual(h % 48, 0, "Height must be divisible by modelPatchSize (48)")
-        XCTAssertEqual(w % 48, 0, "Width must be divisible by modelPatchSize (48)")
+            height: 4000, width: 6000, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
+        XCTAssertEqual(h, 624)
+        XCTAssertEqual(w, 960)
+        XCTAssertLessThanOrEqual((h / 48) * (w / 48), 280)
     }
 
     func testResizeLargeImageApproximateAspectRatio() {
         // 6000×4000 has aspect ratio 1.5:1
         let (h, w) = gemma4UnifiedAspectRatioResize(
-            height: 4000, width: 6000, modelPatchSize: 48, maxPatches: 2520)
+            height: 4000, width: 6000, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
         let ratio = Double(w) / Double(h)
         XCTAssertEqual(ratio, 1.5, accuracy: 0.1, "Aspect ratio should be approximately preserved")
     }
 
     func testResizeSquareImagePreservesAspectAndFitsBudget() {
-        // 96×96 — the resize function upscales to fill the patch budget (Python behavior).
-        // What matters: result is divisible by 48 and within the 2520-patch budget.
+        // 96×96 upscales toward the budget: ideal 803.2 → 768×768 → 16×16 = 256.
         let (h, w) = gemma4UnifiedAspectRatioResize(
-            height: 96, width: 96, modelPatchSize: 48, maxPatches: 2520)
-        XCTAssertEqual(h % 48, 0, "H must be divisible by 48")
-        XCTAssertEqual(w % 48, 0, "W must be divisible by 48")
-        let patches = (h / 48) * (w / 48)
-        XCTAssertLessThanOrEqual(patches, 2520)
-        // Square input → square output
-        XCTAssertEqual(h, w, "Square input should produce square output")
+            height: 96, width: 96, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
+        XCTAssertEqual(h, 768)
+        XCTAssertEqual(w, 768)
     }
 
     func testResizeAspectRatioPreserved2to1() {
-        // 2:1 landscape image → result maintains that ratio
+        // 200×400 (H×W): factor 2.840 → H 568→528 (11), W 1136→1104 (23) → 253 patches.
         let (h, w) = gemma4UnifiedAspectRatioResize(
-            height: 200, width: 400, modelPatchSize: 48, maxPatches: 2520)
-        XCTAssertEqual(h % 48, 0)
-        XCTAssertEqual(w % 48, 0)
-        // aspect ratio ≈ 2:1 (width:height)
+            height: 200, width: 400, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
+        XCTAssertEqual(h, 528)
+        XCTAssertEqual(w, 1104)
         let ratio = Double(w) / Double(h)
         XCTAssertEqual(ratio, 2.0, accuracy: 0.25, "2:1 aspect should be approximately preserved")
-        let patches = (h / 48) * (w / 48)
-        XCTAssertLessThanOrEqual(patches, 2520)
+    }
+
+    func testResizeGoldenImageDims() {
+        // The parity test image (1206×2110 W×H) → 576×1056 → 12×22 = 264 patches,
+        // matching the Python mlx-vlm golden run exactly.
+        let (h, w) = gemma4UnifiedAspectRatioResize(
+            height: 2110, width: 1206, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
+        XCTAssertEqual(h, 1056)
+        XCTAssertEqual(w, 576)
+        XCTAssertEqual((h / 48) * (w / 48), 264)
     }
 
     func testResizeResultDivisibleByModelPatchSize() {
-        // Various unusual dimensions
+        // Various unusual dimensions: dims multiple of 48, ≤ 280 model patches,
+        // and the area budget (645,120 px) is never exceeded.
         let testCases: [(Int, Int)] = [
             (1000, 750), (3000, 4000), (100, 100), (7680, 4320),
         ]
         for (inH, inW) in testCases {
             let (h, w) = gemma4UnifiedAspectRatioResize(
-                height: inH, width: inW, modelPatchSize: 48, maxPatches: 2520)
+                height: inH, width: inW, patchSize: 16, maxPatches: 2520, poolingKernelSize: 3)
             XCTAssertEqual(h % 48, 0, "H=\(h) not divisible by 48 for input \(inH)×\(inW)")
             XCTAssertEqual(w % 48, 0, "W=\(w) not divisible by 48 for input \(inH)×\(inW)")
-            let patches = (h / 48) * (w / 48)
-            XCTAssertLessThanOrEqual(patches, 2520,
-                "Patch count \(patches) exceeds budget for input \(inH)×\(inW)")
+            XCTAssertLessThanOrEqual((h / 48) * (w / 48), 280,
+                "Patch count exceeds 280 model-patch budget for input \(inH)×\(inW)")
+            XCTAssertLessThanOrEqual(h * w, 645_120,
+                "Pixel area exceeds budget for input \(inH)×\(inW)")
         }
     }
 
@@ -416,7 +423,7 @@ public class Gemma4UnifiedProcessorTests: XCTestCase {
             .cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (patches, _, _) = processor.preprocessSingleImage(whiteImage)
+        let (patches, _, _, _, _) = processor.preprocessSingleImage(whiteImage)
         let data = patches.asArray(Float.self)
         for v in data.prefix(10) {
             XCTAssertEqual(v, 1.0, accuracy: 0.02, "White pixel should scale to ≈ 1.0")
@@ -429,7 +436,7 @@ public class Gemma4UnifiedProcessorTests: XCTestCase {
             .cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (patches, _, _) = processor.preprocessSingleImage(blackImage)
+        let (patches, _, _, _, _) = processor.preprocessSingleImage(blackImage)
         let data = patches.asArray(Float.self)
         for v in data.prefix(10) {
             XCTAssertEqual(v, 0.0, accuracy: 0.02, "Black pixel should scale to ≈ 0.0")
@@ -444,7 +451,7 @@ public class Gemma4UnifiedProcessorTests: XCTestCase {
             .cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (patches, _, _) = processor.preprocessSingleImage(greyImage)
+        let (patches, _, _, _, _) = processor.preprocessSingleImage(greyImage)
         let data = patches.asArray(Float.self)
         for v in data.prefix(5) {
             XCTAssertGreaterThan(v, 0.3, "Grey should not recentre to 0")
@@ -456,40 +463,65 @@ public class Gemma4UnifiedProcessorTests: XCTestCase {
 
     func testPreprocessOutputShapes48x48() throws {
         try skipIfMLXUnavailable()
+        // Python always rescales toward the pixel budget (max_patches·16² px),
+        // UPSCALING small images: 48×48 → factor √(645120/2304) ≈ 16.73 →
+        // floor(803/48)·48 = 768×768 → 16×16 = 256 patches.
         let image = CIImage(color: CIColor.white)
             .cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (patches, positions, realCount) = processor.preprocessSingleImage(image)
+        let (patches, positions, realCount, gridH, gridW) = processor.preprocessSingleImage(image)
 
         XCTAssertEqual(patches.dim(0), config.maxSoftTokens)
         XCTAssertEqual(patches.dim(1), 48 * 48 * 3)
         XCTAssertEqual(positions.dim(0), config.maxSoftTokens)
         XCTAssertEqual(positions.dim(1), 2)
-        XCTAssertEqual(realCount, 1)
+        XCTAssertEqual(realCount, 256)
+        XCTAssertEqual(gridH, 16)
+        XCTAssertEqual(gridW, 16)
     }
 
     func testPreprocessOutputShapes96x48() throws {
         try skipIfMLXUnavailable()
-        // 96×48: 2 patches wide × 1 patch tall = 2
+        // 96×48 (W×H): factor √(645120/4608) ≈ 11.83 → H 48·11.83=567.9 →
+        // floor→528 (11 patches); W 96·11.83=1135.9 → floor→1104 (23 patches)
+        // → 11×23 = 253 patches.
         let image = CIImage(color: CIColor.white)
             .cropped(to: CGRect(x: 0, y: 0, width: 96, height: 48))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (_, _, realCount) = processor.preprocessSingleImage(image)
-        XCTAssertEqual(realCount, 2)
+        let (_, _, realCount, gridH, gridW) = processor.preprocessSingleImage(image)
+        XCTAssertEqual(gridH, 11)
+        XCTAssertEqual(gridW, 23)
+        XCTAssertEqual(realCount, 253)
     }
 
-    func testCombinedTensorShape() throws {
+    func testPreprocessGoldenImageDims() throws {
         try skipIfMLXUnavailable()
+        // Golden parity case (reference/parity): a 1206×2110 (W×H) photo resizes
+        // to 576×1056 → 12×22 grid = 264 real patches. The Python mlx-vlm run on
+        // the same image produced exactly 264 image tokens.
         let image = CIImage(color: CIColor.white)
-            .cropped(to: CGRect(x: 0, y: 0, width: 48, height: 48))
+            .cropped(to: CGRect(x: 0, y: 0, width: 1206, height: 2110))
         let config = Self.defaultConfig
         let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
-        let (patches, positions, _) = processor.preprocessSingleImage(image)
-        let combined = concatenated([patches, positions.asType(.float32)], axis: 1)
-        XCTAssertEqual(combined.dim(0), 280)
-        XCTAssertEqual(combined.dim(1), 6914, "Combined = 6912 pixels + 2 position coords")
+        let (_, _, realCount, gridH, gridW) = processor.preprocessSingleImage(image)
+        XCTAssertEqual(gridH, 22)
+        XCTAssertEqual(gridW, 12)
+        XCTAssertEqual(realCount, 264)
+    }
+
+    func testGridDimensionsMatchPatchCount() throws {
+        try skipIfMLXUnavailable()
+        // 144×96 → 3 patches wide × 2 patches tall.
+        let image = CIImage(color: CIColor.white)
+            .cropped(to: CGRect(x: 0, y: 0, width: 144, height: 96))
+        let config = Self.defaultConfig
+        let processor = Gemma4UnifiedProcessor(config, tokenizer: TestTokenizer())
+        let (patches, _, realCount, gridH, gridW) = processor.preprocessSingleImage(image)
+        XCTAssertEqual(realCount, gridH * gridW,
+            "real patch count must equal the grid the model derives position ids from")
+        XCTAssertEqual(patches.dim(1), 6912, "pixels carry patch data only (no packed ids)")
     }
 
     // MARK: - Processor config file name (documentation test — always runs)
