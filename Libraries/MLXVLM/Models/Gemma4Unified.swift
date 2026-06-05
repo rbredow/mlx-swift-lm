@@ -67,7 +67,8 @@ public final class Gemma4UnifiedVisionEmbedder: Module {
         self.patchDim = patchDim
 
         self._patchLN1.wrappedValue = LayerNorm(dimensions: patchDim)
-        self._patchDense.wrappedValue = Linear(patchDim, config.mmEmbedDim, bias: false)
+        // The real checkpoint contains patch_dense.bias [3840] — use bias: true.
+        self._patchDense.wrappedValue = Linear(patchDim, config.mmEmbedDim, bias: true)
         self._patchLN2.wrappedValue = LayerNorm(dimensions: config.mmEmbedDim)
         // Plain parameter [mm_posemb_size, 2, mm_embed_dim], initialised to zeros like Python.
         self._posEmbedding.wrappedValue = MLXArray.zeros(
@@ -165,6 +166,7 @@ private func gemma4UnifiedCompactPrefixRows(
 ///
 /// Quantization: default 4-bit g64 from config; patch_dense and embedding_projection weights
 /// are quantized (.scales/.biases present in index.json); pos_embedding and LayerNorms are NOT.
+/// patch_dense also has a plain bias (.bias key in weights) — `bias: true` is required.
 public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
 
     @ModuleInfo(key: "language_model") private var languageModel: Gemma4TextLanguageModel
@@ -229,6 +231,8 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
     ///   - imagePositionIds: [N, P_padded, 2] — xy grid ids, -1 = padding. If nil, derived
     ///     from pixel tensor assuming all patches are valid (no padding).
     /// - Returns: [total_real_patches, hidden_size] — compacted across images.
+    ///
+    /// - Note: Also exposed publicly as `encodeImageForDebug` for parity testing.
     func getImageFeatures(
         pixelValues: MLXArray,
         imagePositionIds: MLXArray?
@@ -250,6 +254,20 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider {
             // No position IDs — all patches are valid; flatten [N, P, D] → [N*P, D].
             return projected.reshaped(-1, projected.dim(2))
         }
+    }
+
+    /// Public debug accessor for vision features — used by the parity test harness.
+    ///
+    /// Runs the vision embedder + projection for a batch of pixel patches and returns
+    /// the compacted [total_real_patches, hidden_size] features. This is the exact same
+    /// computation as the internal `getImageFeatures` — exposed publicly so tests can
+    /// compare against Python's `model.get_image_features(...)` output without needing
+    /// `@testable import` (which doesn't work across executable targets).
+    public func encodeImageForDebug(
+        pixelValues: MLXArray,
+        imagePositionIds: MLXArray?
+    ) throws -> MLXArray {
+        try getImageFeatures(pixelValues: pixelValues, imagePositionIds: imagePositionIds)
     }
 
     // MARK: - Input embeddings

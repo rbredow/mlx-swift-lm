@@ -99,7 +99,10 @@ public struct Gemma4UnifiedProcessorConfiguration: Codable, Sendable {
         imageSeqLength = try top.decodeIfPresent(Int.self, forKey: .imageSeqLength) ?? 280
         imageTokenId = try top.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? 258_880
         boiTokenId = try top.decodeIfPresent(Int.self, forKey: .boiTokenId) ?? 255_999
-        eoiTokenId = try top.decodeIfPresent(Int.self, forKey: .eoiTokenId)
+        // Default to 258882 (<image|>) — the HF processor_config.json does not include
+        // eoi_token_id, but the Python Gemma4Processor reads it from the tokenizer as
+        // eoi_token_id = 258882.  Hard-code the same default here so the eoi is always emitted.
+        eoiTokenId = try top.decodeIfPresent(Int.self, forKey: .eoiTokenId) ?? 258_882
 
         // Image-processor sub-config (nested dict or absent → use defaults).
         if let ipContainer = try? top.nestedContainer(
